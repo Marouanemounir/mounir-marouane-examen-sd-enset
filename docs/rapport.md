@@ -39,48 +39,13 @@
 
 ### 2.2 Architecture technique
 
-```mermaid
-flowchart LR
-    user([Client Web / Mobile]) --> web[ebank-web<br/>Angular :4200]
-    web --> gw[gateway-service<br/>Spring Cloud Gateway :8888]
+![Architecture technique](screenshots/00-architecture.png)
 
-    subgraph tech[Services techniques]
-        disc[discovery-service<br/>Eureka :8761]
-        conf[config-service<br/>Config Server :9999]
-    end
-
-    subgraph ben[beneficiary-service :8081]
-        bc[Command side<br/>Aggregate] --- bq[Query side<br/>Projection JPA]
-    end
-    subgraph trf[transfer-service :8082]
-        tc[Command side<br/>Aggregate] --- tq[Query side<br/>Projection JPA]
-    end
-    bot[chat-bot-service :8083]
-
-    gw -->|lb://| ben
-    gw -->|lb://| trf
-    gw -->|lb://| bot
-
-    bc <-->|Commands / Events| axon[(Axon Server<br/>Broker + Event Store<br/>:8024 / :8124)]
-    tc <-->|Commands / Events| axon
-    axon -->|Events| bq
-    axon -->|Events| tq
-    bq --> db1[(DB beneficiaries)]
-    tq --> db2[(DB transfers)]
-
-    bot -->|MCP / SSE| bq
-    bot -->|MCP / SSE| tq
-    bot -->|HTTPS| llm[[OpenAI API]]
-
-    ben -. register / config .-> disc
-    trf -.-> disc
-    bot -.-> disc
-    gw -.-> disc
-    ben -.-> conf
-    trf -.-> conf
-    bot -.-> conf
-    gw -.-> conf
-```
+Les serveurs MCP ne sont pas des processus séparés : ils sont **intégrés** dans
+`beneficiary-service` et `transfer-service` (starter `spring-ai-starter-mcp-server-webmvc`,
+endpoint SSE `/sse`) et n'exposent que la partie lecture. Tous les services (pas seulement la
+gateway) s'enregistrent dans Eureka et lisent leur configuration dans le Config Server.
+En développement, les projections utilisent H2 ; en Docker, PostgreSQL.
 
 | Flèche | Protocole |
 |--------|-----------|
@@ -92,7 +57,7 @@ flowchart LR
 | Chatbot → LLM | HTTPS (API OpenAI) |
 | Services → Config / Eureka | HTTP |
 
-### 2.3 Organisation interne d'un service CQRS (style du cours)
+### 2.3 Organisation interne d'un service CQRS
 
 ```
 ma.enset.ebank.<service>
@@ -114,84 +79,13 @@ ma.enset.ebank.<service>
 
 ### 2.4 Diagramme de classes global
 
-```mermaid
-classDiagram
-    direction LR
+![Diagramme de classes global](screenshots/00-class-diagram.png)
 
-    class Beneficiary {
-        String id
-        String firstName
-        String lastName
-        String rib
-        PersonType type
-    }
-    class PersonType {
-        <<enumeration>>
-        PHYSICAL
-        MORAL
-    }
-    class Transfer {
-        String id
-        String beneficiaryId
-        String sourceRib
-        BigDecimal amount
-        String description
-        Instant date
-        TransferType type
-        TransferStatus status
-    }
-    class TransferType {
-        <<enumeration>>
-        NORMAL
-        INSTANT
-    }
-    class TransferStatus {
-        <<enumeration>>
-        PENDING
-        EXECUTED
-        REJECTED
-        CANCELED
-        +canTransitionTo(TransferStatus) boolean
-    }
-    Beneficiary --> PersonType
-    Transfer --> TransferType
-    Transfer --> TransferStatus
-    Transfer "*" ..> "1" Beneficiary : beneficiaryId
-
-    class BeneficiaryAggregate {
-        <<Aggregate>>
-        String beneficiaryId
-        +handle(CreateBeneficiaryCommand)
-        +handle(UpdateBeneficiaryCommand)
-        -isRibValid(String) boolean
-    }
-    class TransferAggregate {
-        <<Aggregate>>
-        String transferId
-        +handle(CreateTransferCommand)
-        +handle(ChangeTransferStatusCommand)
-        -checkBalance(String, BigDecimal) boolean
-    }
-    BeneficiaryAggregate ..> BeneficiaryCreatedEvent : apply
-    BeneficiaryAggregate ..> BeneficiaryUpdatedEvent : apply
-    TransferAggregate ..> TransferCreatedEvent : apply
-    TransferAggregate ..> TransferStatusChangedEvent : apply
-
-    class BeneficiaryEventHandler {
-        <<Projection>>
-        +on(BeneficiaryCreatedEvent)
-        +on(BeneficiaryUpdatedEvent)
-        +on(GetAllBeneficiariesQuery) List
-    }
-    class TransferEventHandler {
-        <<Projection>>
-        +on(TransferCreatedEvent)
-        +on(TransferStatusChangedEvent)
-        +on(GetAllTransfersQuery) List
-    }
-    BeneficiaryEventHandler --> Beneficiary : persist
-    TransferEventHandler --> Transfer : persist
-```
+Le diagramme distingue les deux côtés du CQRS : les **agrégats** (écriture) publient des
+événements (`apply`) et ne sont jamais stockés en base, ils sont reconstruits à partir de
+l'Event Store ; les **projections** consomment ces événements et persistent les **entités de
+lecture** `Beneficiary` et `Transfer`. Le détail exact des événements (par exemple
+`TransferStatusChangedEvent(previousStatus, newStatus, reason, date)`) est donné aux sections 3 et 4.
 
 ### 2.5 Machine à états d'un virement
 
@@ -837,6 +731,10 @@ flowchart LR
 | `docker` | uniquement sur `push`, une **matrice** de 7 jobs parallèles (un par image) : `docker/build-push-action` publie `ghcr.io/<owner>/ebank-<service>` sur GitHub Container Registry avec `GITHUB_TOKEN`, tags `latest` et SHA du commit |
 | `deploy-test` | démarrage de la stack (sans le chatbot, qui exige une clé OpenAI) avec `docker compose up --wait`, puis *smoke test* via la gateway : création d'un bénéficiaire, lecture de la projection, vérification qu'un virement de 50 DH est refusé (`400`). Logs affichés en cas d'échec, `docker compose down -v` dans tous les cas |
 
+Exécution du pipeline sur GitHub (tous les jobs au vert, 7 images publiées par la matrice `docker`) :
+
+![GitHub Actions](screenshots/54-github-actions.png)
+
 Vérification locale de l'étape `backend` :
 
 ```
@@ -894,23 +792,7 @@ et un `Ingress` devant la gateway et le frontend.
 
 ### 9.2 Architecture proposée
 
-```mermaid
-flowchart LR
-    user([Client]) -->|1. login OIDC<br/>Authorization Code + PKCE| kc[Keycloak<br/>realm ebank]
-    kc -->|2. access token JWT<br/>+ refresh token| web[ebank-web Angular]
-    web -->|3. HTTPS<br/>Authorization: Bearer JWT| gw[gateway-service<br/>TLS, rate limiting]
-    gw -->|4. relais du JWT<br/>réseau interne| ben[beneficiary-service]
-    gw -->|JWT| trf[transfer-service]
-    gw -->|JWT| bot[chat-bot-service]
-    bot -->|JWT de l'utilisateur<br/>propagé aux appels MCP| ben
-    bot -->|JWT| trf
-    ben -->|TLS + token d'accès| axon[(Axon Server)]
-    trf -->|TLS + token d'accès| axon
-    ben -. clés publiques JWKS .-> kc
-    trf -.-> kc
-    gw -.-> kc
-    vault[(Vault / Secrets)] -. clé OpenAI, mots de passe .-> bot
-```
+![Architecture de sécurité proposée](screenshots/55-security-architecture.png)
 
 ### 9.3 Authentification : Keycloak, OAuth2 et OpenID Connect
 

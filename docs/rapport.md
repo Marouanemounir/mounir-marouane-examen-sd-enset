@@ -221,3 +221,53 @@ par l'agrégat (`TransitionNotAllowedException`) et aucun événement n'est émi
 | chat-bot-service | 8083 |
 | Axon Server (UI / gRPC) | 8024 / 8124 |
 | ebank-web | 4200 |
+
+---
+
+## 3. Service de gestion des bénéficiaires (CQRS + Event Sourcing)
+
+### 3.1 Côté commande (écriture)
+
+| Élément | Classe |
+|---------|--------|
+| Commandes | `CreateBeneficiaryCommand`, `UpdateBeneficiaryCommand`, `DeleteBeneficiaryCommand` |
+| Événements | `BeneficiaryCreatedEvent`, `BeneficiaryUpdatedEvent`, `BeneficiaryDeletedEvent` |
+| Agrégat | `BeneficiaryAggregate` (`@Aggregate`, `@AggregateIdentifier`) |
+| API REST | `POST /commands/beneficiaries`, `PUT /commands/beneficiaries/{id}`, `DELETE /commands/beneficiaries/{id}`, `GET /commands/beneficiaries/{id}/events` |
+
+L'agrégat ne modifie **jamais** son état dans un `@CommandHandler` : il vérifie les règles métier puis
+publie un événement (`AggregateLifecycle.apply`). L'état est mis à jour uniquement dans les
+`@EventSourcingHandler`, ce qui permet de reconstruire l'agrégat en rejouant ses événements depuis
+l'Event Store d'Axon Server.
+
+**Règles métier vérifiées à la création et à la modification :**
+
+- le nom est obligatoire, le prénom est obligatoire pour une personne **physique** (pas pour une personne morale) ;
+- le type de personne est obligatoire ;
+- le **RIB doit être valide**. Pour le POC, la méthode privée `isRibValid` simule la réponse du
+  service REST de validation : un RIB marocain comporte 24 chiffres et sa clé (2 derniers chiffres)
+  rend le nombre complet divisible par 97.
+
+```java
+private boolean isRibValid(String rib) {
+    if (rib == null || !rib.matches("\d{24}")) return false;
+    return new BigInteger(rib).mod(BigInteger.valueOf(97)).intValue() == 0;
+}
+```
+
+**Tests unitaires de l'agrégat** (`AggregateTestFixture`, sans Axon Server) :
+
+| Test | Résultat attendu |
+|------|------------------|
+| `shouldCreateBeneficiaryWhenRibIsValid` | `BeneficiaryCreatedEvent` |
+| `shouldRejectBeneficiaryWhenRibKeyIsWrong` | `InvalidRibException`, aucun événement |
+| `shouldRejectBeneficiaryWhenRibHasWrongFormat` | `InvalidRibException` |
+| `shouldRequireFirstNameForPhysicalPerson` | `InvalidBeneficiaryException` |
+| `shouldAcceptMoralPersonWithoutFirstName` | `BeneficiaryCreatedEvent` |
+| `shouldUpdateBeneficiary` | `BeneficiaryUpdatedEvent` |
+| `shouldDeleteBeneficiary` | `BeneficiaryDeletedEvent`, agrégat marqué supprimé |
+
+```
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```

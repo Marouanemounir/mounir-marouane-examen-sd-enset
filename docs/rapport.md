@@ -474,10 +474,99 @@ Event Store : événements des deux agrégats (`BeneficiaryAggregate` et `Transf
 
 ---
 
-## 6. Services techniques
+## 5. Assistant conversationnel (chat-bot-service + MCP)
 
-> Cette partie a été réalisée avant la question 5, car le chatbot s'appuie sur la découverte
-> et la gateway.
+### 5.1 Principe
+
+```mermaid
+sequenceDiagram
+    participant U as Client (Angular)
+    participant G as gateway-service
+    participant C as chat-bot-service
+    participant L as OpenAI (gpt-4o-mini)
+    participant B as beneficiary-service<br/>(serveur MCP)
+    participant T as transfer-service<br/>(serveur MCP)
+    C->>B: initialisation MCP (SSE /sse) : liste des outils
+    C->>T: initialisation MCP (SSE /sse) : liste des outils
+    U->>G: POST /chat {conversationId, message}
+    G->>C: lb://CHAT-BOT-SERVICE
+    C->>L: prompt + historique + définition des 7 outils
+    L-->>C: appel d'outil searchBeneficiaries("Mounir")
+    C->>B: tools/call searchBeneficiaries
+    B-->>C: [bénéficiaire]
+    L-->>C: appel d'outil listTransfersByBeneficiary(id)
+    C->>T: tools/call listTransfersByBeneficiary
+    T-->>C: [virements]
+    L-->>C: réponse finale en français
+    C-->>U: {answer}
+```
+
+- Chaque service métier est un **serveur MCP** (`spring-ai-starter-mcp-server-webmvc`, transport SSE).
+  Ses outils sont des méthodes annotées `@Tool`, enregistrées via un `MethodToolCallbackProvider`.
+- Les outils n'utilisent **que le `QueryGateway`** : le chatbot n'a accès qu'à la **partie lecture**
+  (CQRS), il ne peut envoyer aucune commande.
+- `chat-bot-service` est un **client MCP** (`spring-ai-starter-mcp-client`). Les outils découverts
+  sont donnés au `ChatClient` de Spring AI ; c'est le LLM qui décide quel outil appeler et avec quels arguments.
+- Une mémoire de conversation (`MessageChatMemoryAdvisor`, indexée par `conversationId`) permet
+  les questions de suivi.
+
+### 5.2 Outils MCP exposés
+
+| Serveur MCP | Outil | Requête Axon |
+|-------------|-------|--------------|
+| beneficiary-service | `listBeneficiaries` | `GetAllBeneficiariesQuery` |
+| | `getBeneficiaryById(id)` | `GetBeneficiaryByIdQuery` |
+| | `searchBeneficiaries(keyword)` | `SearchBeneficiariesQuery` |
+| transfer-service | `listTransfers` | `GetAllTransfersQuery` |
+| | `listTransfersByStatus(status)` | `GetTransfersByStatusQuery` |
+| | `listTransfersByBeneficiary(beneficiaryId)` | `GetTransfersByBeneficiaryQuery` |
+| | `getTransferById(id)` | `GetTransferByIdQuery` |
+
+```java
+@Tool(name = "listTransfersByStatus", description = "Liste les virements dans un etat donne")
+public List<TransferResponseDTO> listTransfersByStatus(
+        @ToolParam(description = "Etat : PENDING, EXECUTED, REJECTED ou CANCELED") TransferStatus status) {
+    return queryGateway.query(new GetTransfersByStatusQuery(status),
+            ResponseTypes.instanceOf(TransferListDTO.class)).join().items();
+}
+```
+
+### 5.3 Configuration du client MCP et du modèle
+
+```properties
+spring.ai.openai.api-key=${OPENAI_API_KEY}
+spring.ai.openai.chat.options.model=${OPENAI_MODEL:gpt-4o-mini}
+spring.ai.mcp.client.sse.connections.beneficiary-service.url=${BENEFICIARY_MCP_URL:http://localhost:8081}
+spring.ai.mcp.client.sse.connections.transfer-service.url=${TRANSFER_MCP_URL:http://localhost:8082}
+```
+
+La clé OpenAI n'est **jamais** dans le code ni dans Git : en développement elle est lue dans un
+fichier `.env` non versionné (`spring.config.import=optional:file:../.env[.properties]`), en
+Docker elle est passée en variable d'environnement.
+
+Le *system prompt* impose : réponses en français, montants en DH, utilisation systématique des
+outils (pas d'invention), accès en lecture seule (refus poli des demandes de modification).
+
+### 5.4 Tests
+
+Outils découverts par le client MCP (`GET /chat/tools`) :
+
+![Outils MCP](screenshots/30-mcp-tools.png)
+
+Conversation passant par la gateway :
+
+![Conversation](screenshots/31-chatbot-conversation.png)
+
+| Question | Comportement observé |
+|----------|----------------------|
+| « Quels virements ai-je envoyés à Mounir… » | enchaîne `searchBeneficiaries` puis `listTransfersByBeneficiary` ; liste correcte avec états et motif |
+| « Et pourquoi celui de 350 DH… » | utilise la **mémoire** de la conversation |
+| « Combien de virements sont en attente… » | `listTransfersByStatus(PENDING)` ; total exact (450 + 2000 = 2450 DH) |
+| « Annule le virement en attente » | refus : accès en lecture seule |
+
+---
+
+## 6. Services techniques
 
 ### 6.1 discovery-service (Eureka Server, port 8761)
 

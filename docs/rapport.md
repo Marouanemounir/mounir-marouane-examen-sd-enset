@@ -271,3 +271,68 @@ private boolean isRibValid(String rib) {
 [INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0
 [INFO] BUILD SUCCESS
 ```
+
+### 3.2 Côté lecture (requêtes)
+
+| Élément | Classe |
+|---------|--------|
+| Entité JPA (projection) | `Beneficiary` |
+| Repository | `BeneficiaryRepository` (+ recherche par nom / prénom) |
+| Requêtes | `GetAllBeneficiariesQuery`, `GetBeneficiaryByIdQuery`, `SearchBeneficiariesQuery` |
+| Projection | `BeneficiaryProjection` : `@EventHandler` (met à jour la table) + `@QueryHandler` (répond aux requêtes) |
+| DTO | `BeneficiaryResponseDTO`, `BeneficiaryListDTO` — l'entité JPA n'est jamais exposée |
+| API REST | `GET /query/beneficiaries`, `GET /query/beneficiaries/{id}`, `GET /query/beneficiaries/search?keyword=` |
+
+Le contrôleur de lecture passe par le `QueryGateway` : il ne connaît ni le repository ni l'entité.
+
+**Problème rencontré et solution.** Avec le sérialiseur Jackson d'Axon, un `@QueryHandler` qui
+renvoie `List<BeneficiaryResponseDTO>` produisait l'erreur
+`Retrieved response [class java.util.ArrayList] is not convertible to a List of the expected response type`.
+En traversant Axon Server, la liste perd le type de ses éléments (Jackson la relit comme une liste
+de `LinkedHashMap`). Renvoyer un tableau ne suffit pas, car Axon le reconvertit en `ArrayList`
+avant de le sérialiser. Solution retenue : un record enveloppe `BeneficiaryListDTO(List<BeneficiaryResponseDTO> items)`
+interrogé avec `ResponseTypes.instanceOf(...)` ; le type générique est porté par le champ du record.
+
+### 3.3 Tests de bout en bout
+
+Les scénarios sont décrits dans `beneficiary-service/requests.http`.
+
+| Scénario | Résultat |
+|----------|----------|
+| Création de 3 bénéficiaires (2 physiques, 1 morale) | `200`, identifiant UUID renvoyé |
+| Création avec une clé RIB fausse | `400 RIB invalide : 007780000123456789012300` |
+| Modification du RIB | `200`, `BeneficiaryUpdatedEvent` (séquence 1) |
+| Liste / recherche / lecture par id | Projection à jour |
+| Id inconnu | `400 Beneficiaire xyz introuvable` |
+
+**Démonstration de l'Event Sourcing.** La base de lecture est une H2 en mémoire. Après un
+redémarrage du service, la table est vide, mais le *Tracking Event Processor* rejoue tous les
+événements stockés dans Axon Server et la projection est reconstruite à l'identique, avec le RIB modifié.
+
+Eureka : le service est enregistré.
+
+![Eureka](screenshots/01-eureka.png)
+
+Axon Server : le service est connecté au contexte `default`.
+
+![Axon Server](screenshots/02-axon-dashboard.png)
+
+Event Store : les 4 événements (3 créations, 1 modification ; séquences 0 puis 1 pour le même agrégat).
+
+![Event Store](screenshots/03-axon-event-store.png)
+
+Lecture de la projection :
+
+![Liste des bénéficiaires](screenshots/04-query-beneficiaries.png)
+
+Historique d'un agrégat, lu dans l'Event Store :
+
+![Événements d'un bénéficiaire](screenshots/05-beneficiary-events.png)
+
+Recherche :
+
+![Recherche](screenshots/06-search-beneficiaries.png)
+
+Règle métier — RIB invalide :
+
+![RIB invalide](screenshots/07-invalid-rib.png)

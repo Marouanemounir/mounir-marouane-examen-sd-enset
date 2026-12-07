@@ -1,0 +1,26 @@
+### Creer un beneficiaire (personne physique, RIB valide)
+POST http://localhost:8081/commands/beneficiaries
+Content-Type: application/json
+
+{"firstName": "Marouane", "lastName": "Mounir", "rib": "007780000123456789012396", "type": "PHYSICAL"}
+
+### Creer un beneficiaire (personne morale)
+POST http://localhost:8081/commands/beneficiaries
+Content-Type: application/json
+
+{"lastName": "ENSET Consulting SARL", "rib": "181000000098765432109894", "type": "MORAL"}
+
+### RIB invalide -> 400
+POST http://localhost:8081/commands/beneficiaries
+Content-Type: application/json
+
+{"firstName": "Ali", "lastName": "Alaoui", "rib": "007780000123456789012300", "type": "PHYSICAL"}
+
+### Lister les beneficiaires (projection)
+GET http://localhost:8081/query/beneficiaries
+
+### Rechercher
+GET http://localhost:8081/query/beneficiaries/search?keyword=mou
+
+### Historique des evenements d'un agregat
+GET http://localhost:8081/commands/beneficiaries/{{id}}/events

@@ -1,0 +1,223 @@
+# Rapport — Projet Systèmes Distribués Agentiques
+
+**ENSET Mohammedia** — Pr. Mohamed YOUSSFI
+**Étudiant :** Marouane MOUNIR
+**Dépôt :** https://github.com/Marouanemounir/mounir-marouane-examen-sd-enset
+
+---
+
+## 1. Préparation et consignes
+
+- Projet Maven multi-modules : un module par micro-service (`pom.xml` parent `ebank-cqrs-parent`).
+- Commits réguliers (environ toutes les 15 minutes), un commit par étape logique.
+- Versions retenues :
+
+| Composant | Version |
+|-----------|---------|
+| Java | 21 |
+| Spring Boot | 3.5.16 |
+| Spring Cloud | 2025.0.3 |
+| Axon Framework | 4.10.3 |
+| Axon Server | 2026.1 (image Docker) |
+| Spring AI | 1.1.8 |
+| Angular | 22 |
+
+---
+
+## 2. Architecture technique et diagramme de classes
+
+### 2.1 Reformulation du besoin
+
+- Un client gère ses **bénéficiaires** (nom, prénom, RIB, type de personne physique ou morale).
+  Un bénéficiaire n'est créé que si son **RIB est valide**.
+- Un client émet des **virements** vers un bénéficiaire depuis un compte (RIB débité).
+  Un virement n'est accepté que si le **montant est > 100 DH** et que le **solde du compte couvre le montant**.
+- Un virement suit un **cycle de vie** : `PENDING → EXECUTED | REJECTED | CANCELED`.
+- Toute modification d'état est un **événement** stocké dans l'Event Store (Event Sourcing) ;
+  les lectures se font sur des **projections** séparées (CQRS).
+- Un **chatbot** interroge la partie lecture des services via **MCP**.
+
+### 2.2 Architecture technique
+
+```mermaid
+flowchart LR
+    user([Client Web / Mobile]) --> web[ebank-web<br/>Angular :4200]
+    web --> gw[gateway-service<br/>Spring Cloud Gateway :8888]
+
+    subgraph tech[Services techniques]
+        disc[discovery-service<br/>Eureka :8761]
+        conf[config-service<br/>Config Server :9999]
+    end
+
+    subgraph ben[beneficiary-service :8081]
+        bc[Command side<br/>Aggregate] --- bq[Query side<br/>Projection JPA]
+    end
+    subgraph trf[transfer-service :8082]
+        tc[Command side<br/>Aggregate] --- tq[Query side<br/>Projection JPA]
+    end
+    bot[chat-bot-service :8083]
+
+    gw -->|lb://| ben
+    gw -->|lb://| trf
+    gw -->|lb://| bot
+
+    bc <-->|Commands / Events| axon[(Axon Server<br/>Broker + Event Store<br/>:8024 / :8124)]
+    tc <-->|Commands / Events| axon
+    axon -->|Events| bq
+    axon -->|Events| tq
+    bq --> db1[(DB beneficiaries)]
+    tq --> db2[(DB transfers)]
+
+    bot -->|MCP / SSE| bq
+    bot -->|MCP / SSE| tq
+    bot -->|HTTPS| llm[[OpenAI API]]
+
+    ben -. register / config .-> disc
+    trf -.-> disc
+    bot -.-> disc
+    gw -.-> disc
+    ben -.-> conf
+    trf -.-> conf
+    bot -.-> conf
+    gw -.-> conf
+```
+
+| Flèche | Protocole |
+|--------|-----------|
+| Angular → Gateway → services | HTTP REST (JSON) |
+| Gateway → services | Découverte Eureka (`lb://SERVICE`) |
+| Côté commande ↔ Axon Server | gRPC (Command Bus, Event Store) |
+| Axon Server → projections | Event Bus (Tracking Event Processors) |
+| Chatbot → services métier | MCP (transport SSE), outils en **lecture seule** |
+| Chatbot → LLM | HTTPS (API OpenAI) |
+| Services → Config / Eureka | HTTP |
+
+### 2.3 Organisation interne d'un service CQRS (style du cours)
+
+```
+ma.enset.ebank.<service>
+├── commands
+│   ├── aggregates      # Aggregate Axon (@CommandHandler, @EventSourcingHandler)
+│   ├── commands        # Commandes (records)
+│   └── controllers     # REST : POST / PUT  → CommandGateway
+├── events              # Événements (records)
+├── enums
+├── exceptions          # Exceptions métier
+└── query
+    ├── entities        # Entités JPA (projection)
+    ├── repositories
+    ├── handlers        # @EventHandler (projection) + @QueryHandler
+    ├── queries         # Requêtes (records)
+    ├── controllers     # REST : GET → QueryGateway
+    └── mcp             # Outils MCP (@Tool) exposés au chatbot
+```
+
+### 2.4 Diagramme de classes global
+
+```mermaid
+classDiagram
+    direction LR
+
+    class Beneficiary {
+        String id
+        String firstName
+        String lastName
+        String rib
+        PersonType type
+    }
+    class PersonType {
+        <<enumeration>>
+        PHYSICAL
+        MORAL
+    }
+    class Transfer {
+        String id
+        String beneficiaryId
+        String sourceRib
+        BigDecimal amount
+        String description
+        Instant date
+        TransferType type
+        TransferStatus status
+    }
+    class TransferType {
+        <<enumeration>>
+        NORMAL
+        INSTANT
+    }
+    class TransferStatus {
+        <<enumeration>>
+        PENDING
+        EXECUTED
+        REJECTED
+        CANCELED
+        +canTransitionTo(TransferStatus) boolean
+    }
+    Beneficiary --> PersonType
+    Transfer --> TransferType
+    Transfer --> TransferStatus
+    Transfer "*" ..> "1" Beneficiary : beneficiaryId
+
+    class BeneficiaryAggregate {
+        <<Aggregate>>
+        String beneficiaryId
+        +handle(CreateBeneficiaryCommand)
+        +handle(UpdateBeneficiaryCommand)
+        -isRibValid(String) boolean
+    }
+    class TransferAggregate {
+        <<Aggregate>>
+        String transferId
+        +handle(CreateTransferCommand)
+        +handle(ChangeTransferStatusCommand)
+        -checkBalance(String, BigDecimal) boolean
+    }
+    BeneficiaryAggregate ..> BeneficiaryCreatedEvent : apply
+    BeneficiaryAggregate ..> BeneficiaryUpdatedEvent : apply
+    TransferAggregate ..> TransferCreatedEvent : apply
+    TransferAggregate ..> TransferStatusChangedEvent : apply
+
+    class BeneficiaryEventHandler {
+        <<Projection>>
+        +on(BeneficiaryCreatedEvent)
+        +on(BeneficiaryUpdatedEvent)
+        +on(GetAllBeneficiariesQuery) List
+    }
+    class TransferEventHandler {
+        <<Projection>>
+        +on(TransferCreatedEvent)
+        +on(TransferStatusChangedEvent)
+        +on(GetAllTransfersQuery) List
+    }
+    BeneficiaryEventHandler --> Beneficiary : persist
+    TransferEventHandler --> Transfer : persist
+```
+
+### 2.5 Machine à états d'un virement
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : CreateTransferCommand<br/>(montant > 100, solde suffisant)
+    PENDING --> EXECUTED : exécution
+    PENDING --> REJECTED : rejet (contrôle banque)
+    PENDING --> CANCELED : annulation par le client
+    EXECUTED --> [*]
+    REJECTED --> [*]
+    CANCELED --> [*]
+```
+
+Les états `EXECUTED`, `REJECTED` et `CANCELED` sont **terminaux** : toute autre transition est refusée
+par l'agrégat (`TransitionNotAllowedException`) et aucun événement n'est émis.
+
+### 2.6 Ports
+
+| Service | Port |
+|---------|------|
+| config-service | 9999 |
+| discovery-service | 8761 |
+| gateway-service | 8888 |
+| beneficiary-service | 8081 |
+| transfer-service | 8082 |
+| chat-bot-service | 8083 |
+| Axon Server (UI / gRPC) | 8024 / 8124 |
+| ebank-web | 4200 |

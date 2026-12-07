@@ -24,6 +24,8 @@ public class EbankAgent {
               un beneficiaire, un virement, un RIB ou un montant.
             - Pour parler des virements d'un beneficiaire designe par son nom, cherche d'abord son
               identifiant avec les outils des beneficiaires.
+            - N'affiche jamais d'identifiant technique (UUID) : quand tu cites un virement, donne le
+              nom du beneficiaire (obtenu avec listBeneficiaries ou getBeneficiaryById).
             - Tu as un acces en lecture seule : tu ne peux ni creer, ni modifier, ni annuler un
               virement. Si le client le demande, explique-lui de le faire depuis l'application.
             - Si une question ne concerne pas la banque, indique poliment que tu ne peux pas y repondre.

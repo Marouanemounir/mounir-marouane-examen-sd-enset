@@ -1,0 +1,98 @@
+<div class="row g-4">
+  <div class="col-lg-4">
+    <div class="card shadow-sm">
+      <div class="card-header fw-semibold"><i class="bi bi-send"></i> Nouveau virement</div>
+      <div class="card-body">
+        <form (ngSubmit)="create()">
+          <div class="mb-2">
+            <label class="form-label">Beneficiaire</label>
+            <select class="form-select" name="beneficiaryId" [(ngModel)]="form.beneficiaryId" required>
+              <option value="" disabled>Choisir...</option>
+              @for (b of beneficiaries(); track b.id) {
+                <option [value]="b.id">{{ b.firstName }} {{ b.lastName }}</option>
+              }
+            </select>
+          </div>
+          <div class="mb-2">
+            <label class="form-label">RIB du compte debite</label>
+            <input class="form-control font-monospace" name="sourceRib" [(ngModel)]="form.sourceRib" maxlength="24" required>
+          </div>
+          <div class="mb-2">
+            <label class="form-label">Montant (DH, &gt; 100)</label>
+            <input class="form-control" type="number" name="amount" [(ngModel)]="form.amount" min="0" step="0.01" required>
+          </div>
+          <div class="mb-2">
+            <label class="form-label">Description</label>
+            <input class="form-control" name="description" [(ngModel)]="form.description">
+          </div>
+          <div class="mb-3">
+            <label class="form-label">Type</label>
+            <div>
+              <div class="form-check form-check-inline">
+                <input class="form-check-input" type="radio" name="type" id="normal" value="NORMAL" [(ngModel)]="form.type">
+                <label class="form-check-label" for="normal">Normal</label>
+              </div>
+              <div class="form-check form-check-inline">
+                <input class="form-check-input" type="radio" name="type" id="instant" value="INSTANT" [(ngModel)]="form.type">
+                <label class="form-check-label" for="instant">Instantane</label>
+              </div>
+            </div>
+          </div>
+          <button class="btn btn-primary" type="submit"><i class="bi bi-send"></i> Envoyer</button>
+        </form>
+      </div>
+    </div>
+    @if (error()) {
+      <div class="alert alert-danger mt-3 py-2"><i class="bi bi-exclamation-triangle"></i> {{ error() }}</div>
+    }
+    @if (success()) {
+      <div class="alert alert-success mt-3 py-2" (click)="success.set(null)">{{ success() }}</div>
+    }
+  </div>
+
+  <div class="col-lg-8">
+    <div class="card shadow-sm">
+      <div class="card-header d-flex align-items-center">
+        <span class="fw-semibold"><i class="bi bi-arrow-left-right"></i> Virements</span>
+        <select class="form-select form-select-sm ms-auto w-auto" [(ngModel)]="statusFilter" (ngModelChange)="load()">
+          <option value="">Tous les etats</option>
+          @for (s of statuses; track s) { <option [value]="s">{{ s }}</option> }
+        </select>
+      </div>
+      <table class="table table-hover mb-0 align-middle small">
+        <thead class="table-light">
+          <tr><th>Date</th><th>Beneficiaire</th><th class="text-end">Montant</th><th>Type</th><th>Etat</th><th class="text-end">Actions</th></tr>
+        </thead>
+        <tbody>
+          @for (t of transfers(); track t.id) {
+            <tr>
+              <td>{{ t.date | date:'dd/MM/yyyy HH:mm' }}</td>
+              <td>
+                {{ beneficiaryNames().get(t.beneficiaryId) ?? t.beneficiaryId }}
+                <div class="text-muted">{{ t.description }}</div>
+              </td>
+              <td class="text-end fw-semibold">{{ t.amount | number:'1.2-2' }} DH</td>
+              <td>{{ t.type === 'INSTANT' ? 'Instantane' : 'Normal' }}</td>
+              <td>
+                <span class="badge" [class]="badge(t.status)">{{ t.status }}</span>
+                @if (t.statusReason) { <div class="text-muted">{{ t.statusReason }}</div> }
+              </td>
+              <td class="text-end text-nowrap">
+                @if (t.status === 'PENDING') {
+                  <button class="btn btn-sm btn-outline-success" (click)="execute(t)" title="Executer"><i class="bi bi-check2-circle"></i></button>
+                  <button class="btn btn-sm btn-outline-danger ms-1" (click)="reject(t)" title="Rejeter"><i class="bi bi-x-octagon"></i></button>
+                  <!-- Un virement instantane ne peut pas etre annule (regle metier de l'agregat) -->
+                  @if (t.type === 'NORMAL') {
+                    <button class="btn btn-sm btn-outline-secondary ms-1" (click)="cancel(t)" title="Annuler"><i class="bi bi-slash-circle"></i></button>
+                  }
+                }
+              </td>
+            </tr>
+          } @empty {
+            <tr><td colspan="6" class="text-center text-muted py-4">Aucun virement</td></tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>

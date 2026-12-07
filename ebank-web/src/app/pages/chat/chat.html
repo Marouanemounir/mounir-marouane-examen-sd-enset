@@ -1,0 +1,24 @@
+<div class="card shadow-sm mx-auto" style="max-width: 900px">
+  <div class="card-header fw-semibold"><i class="bi bi-robot"></i> Assistant e-bank <span class="text-muted fw-normal small">(MCP, lecture seule)</span></div>
+  <div class="card-body" style="min-height: 420px">
+    @for (m of messages(); track $index) {
+      <div class="d-flex mb-2" [class.justify-content-end]="m.role === 'user'">
+        <div class="bubble px-3 py-2 rounded-3" [class.text-bg-primary]="m.role === 'user'" [class.bg-body-secondary]="m.role === 'assistant'">{{ m.text }}</div>
+      </div>
+    }
+    @if (loading()) {
+      <div class="text-muted small"><span class="spinner-border spinner-border-sm"></span> L'assistant consulte vos donnees...</div>
+    }
+  </div>
+  <div class="card-footer">
+    <div class="mb-2">
+      @for (s of suggestions; track s) {
+        <button class="btn btn-sm btn-outline-secondary me-1 mb-1" (click)="send(s)">{{ s }}</button>
+      }
+    </div>
+    <form class="d-flex" (ngSubmit)="send()">
+      <input class="form-control" name="question" [(ngModel)]="question" placeholder="Posez votre question..." autocomplete="off">
+      <button class="btn btn-primary ms-2" type="submit" [disabled]="loading()"><i class="bi bi-send"></i></button>
+    </form>
+  </div>
+</div>

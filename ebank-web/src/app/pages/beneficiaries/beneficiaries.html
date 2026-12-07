@@ -1,0 +1,82 @@
+<div class="row g-4">
+  <div class="col-lg-4">
+    <div class="card shadow-sm">
+      <div class="card-header fw-semibold">
+        <i class="bi bi-person-plus"></i> {{ editingId() ? 'Modifier le beneficiaire' : 'Nouveau beneficiaire' }}
+      </div>
+      <div class="card-body">
+        <form (ngSubmit)="save()">
+          <div class="mb-2">
+            <label class="form-label">Type de personne</label>
+            <select class="form-select" name="type" [(ngModel)]="form.type">
+              <option value="PHYSICAL">Personne physique</option>
+              <option value="MORAL">Personne morale</option>
+            </select>
+          </div>
+          @if (form.type === 'PHYSICAL') {
+            <div class="mb-2">
+              <label class="form-label">Prenom</label>
+              <input class="form-control" name="firstName" [(ngModel)]="form.firstName">
+            </div>
+          }
+          <div class="mb-2">
+            <label class="form-label">{{ form.type === 'MORAL' ? 'Raison sociale' : 'Nom' }}</label>
+            <input class="form-control" name="lastName" [(ngModel)]="form.lastName" required>
+          </div>
+          <div class="mb-3">
+            <label class="form-label">RIB (24 chiffres)</label>
+            <input class="form-control font-monospace" name="rib" [(ngModel)]="form.rib" maxlength="24" required>
+          </div>
+          <button class="btn btn-primary" type="submit">
+            <i class="bi bi-check-lg"></i> {{ editingId() ? 'Enregistrer' : 'Creer' }}
+          </button>
+          @if (editingId()) {
+            <button class="btn btn-outline-secondary ms-2" type="button" (click)="reset()">Annuler</button>
+          }
+        </form>
+      </div>
+    </div>
+    @if (error()) {
+      <div class="alert alert-danger mt-3 py-2"><i class="bi bi-exclamation-triangle"></i> {{ error() }}</div>
+    }
+    @if (success()) {
+      <div class="alert alert-success mt-3 py-2" (click)="success.set(null)">{{ success() }}</div>
+    }
+  </div>
+
+  <div class="col-lg-8">
+    <div class="card shadow-sm">
+      <div class="card-header d-flex align-items-center">
+        <span class="fw-semibold"><i class="bi bi-people"></i> Beneficiaires</span>
+        <form class="ms-auto d-flex" (ngSubmit)="load()">
+          <input class="form-control form-control-sm" name="keyword" [(ngModel)]="keyword" placeholder="Rechercher un nom">
+          <button class="btn btn-sm btn-outline-primary ms-1" type="submit"><i class="bi bi-search"></i></button>
+        </form>
+      </div>
+      <table class="table table-hover mb-0 align-middle">
+        <thead class="table-light">
+          <tr><th>Nom</th><th>RIB</th><th>Type</th><th class="text-end">Actions</th></tr>
+        </thead>
+        <tbody>
+          @for (b of beneficiaries(); track b.id) {
+            <tr>
+              <td>{{ b.firstName }} {{ b.lastName }}</td>
+              <td class="font-monospace small">{{ b.rib }}</td>
+              <td>
+                <span class="badge" [class.text-bg-info]="b.type === 'PHYSICAL'" [class.text-bg-secondary]="b.type === 'MORAL'">
+                  {{ b.type === 'PHYSICAL' ? 'Physique' : 'Morale' }}
+                </span>
+              </td>
+              <td class="text-end">
+                <button class="btn btn-sm btn-outline-primary" (click)="edit(b)" title="Modifier"><i class="bi bi-pencil"></i></button>
+                <button class="btn btn-sm btn-outline-danger ms-1" (click)="remove(b)" title="Supprimer"><i class="bi bi-trash"></i></button>
+              </td>
+            </tr>
+          } @empty {
+            <tr><td colspan="4" class="text-center text-muted py-4">Aucun beneficiaire</td></tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>

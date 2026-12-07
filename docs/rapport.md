@@ -650,3 +650,76 @@ Route dynamique :
 Routes chargées (`/actuator/gateway/routes`) :
 
 ![Routes de la gateway](screenshots/23-gateway-routes.png)
+
+---
+
+## 7. Interface web (Angular)
+
+### 7.1 Structure
+
+Application **Angular 22** standalone (sans `NgModule`), état géré avec des **signals**, nouvelle
+syntaxe de contrôle de flux (`@if`, `@for`), Bootstrap 5 et Bootstrap Icons.
+
+```
+ebank-web/src
+├── environments/environment.ts   # gatewayUrl = http://localhost:8888
+└── app
+    ├── models/                    # Beneficiary, Transfer (interfaces TypeScript)
+    ├── services/                  # BeneficiaryService, TransferService, ChatService, http-error
+    ├── pages/
+    │   ├── beneficiaries/         # formulaire (création / modification) + liste + recherche
+    │   ├── transfers/             # formulaire + liste filtrable + actions d'état
+    │   └── chat/                  # assistant conversationnel
+    ├── app.routes.ts
+    └── app.config.ts              # provideRouter, provideHttpClient
+```
+
+**Intégration via la passerelle :** tous les services Angular appellent uniquement
+`environment.gatewayUrl` (`http://localhost:8888`). Le frontend ne connaît aucun port de
+micro-service ; le CORS est géré une seule fois par la gateway.
+
+Les services Angular respectent la séparation CQRS de l'API : les lectures appellent
+`/query/...` et les écritures `/commands/...` (réponse texte : identifiant de l'agrégat).
+
+**Cohérence à terme.** Une commande réussie ne signifie pas que la projection est déjà à jour :
+l'événement est traité de façon asynchrone par le côté lecture. Après chaque commande, l'interface
+relit donc la liste après un court délai (`refreshSoon()`, 400 ms).
+
+**Règles métier dans l'interface.** Les boutons d'action ne sont affichés que pour un virement
+`PENDING`, et le bouton « Annuler » est masqué pour un virement instantané. Ce n'est qu'un confort :
+la vérification reste faite par l'agrégat, et les messages d'erreur du backend (`400`) sont
+affichés tels quels à l'utilisateur.
+
+### 7.2 Captures
+
+Liste des bénéficiaires :
+
+![Bénéficiaires](screenshots/40-web-beneficiaries.png)
+
+Création refusée (RIB invalide, message renvoyé par l'agrégat) :
+
+![RIB invalide](screenshots/41-web-invalid-rib.png)
+
+Bénéficiaire créé :
+
+![Bénéficiaire créé](screenshots/42-web-beneficiary-created.png)
+
+Virements (badges d'état, motifs, actions sur les virements en attente) :
+
+![Virements](screenshots/43-web-transfers.png)
+
+Montant refusé (≤ 100 DH) :
+
+![Montant refusé](screenshots/44-web-amount-error.png)
+
+Virement créé puis exécuté depuis l'interface :
+
+![Virement exécuté](screenshots/45-web-transfer-executed.png)
+
+Assistant conversationnel :
+
+![Chatbot](screenshots/46-web-chat.png)
+
+Pendant ce test, le chatbot affichait d'abord les identifiants techniques (UUID) des bénéficiaires.
+Le *system prompt* a été complété (« n'affiche jamais d'identifiant technique, donne le nom du
+bénéficiaire ») : le modèle appelle désormais aussi l'outil des bénéficiaires pour résoudre les noms.

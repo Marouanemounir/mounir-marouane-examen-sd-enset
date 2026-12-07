@@ -723,3 +723,138 @@ Assistant conversationnel :
 Pendant ce test, le chatbot affichait d'abord les identifiants techniques (UUID) des bénéficiaires.
 Le *system prompt* a été complété (« n'affiche jamais d'identifiant technique, donne le nom du
 bénéficiaire ») : le modèle appelle désormais aussi l'outil des bénéficiaires pour résoudre les noms.
+
+---
+
+## 8. Pipeline DevOps
+
+### 8.1 Dockerfiles
+
+**Services Spring Boot** (même fichier pour les 6 services) : image JRE seule, le jar est construit
+en amont par Maven (en local ou dans le pipeline).
+
+```dockerfile
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY target/*.jar app.jar
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+**Frontend Angular** : build *multi-stage* — Node compile l'application, Nginx sert les fichiers
+statiques (l'image finale ne contient ni Node ni les sources).
+
+```dockerfile
+FROM node:24-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npx ng build --configuration production
+
+FROM nginx:alpine
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist/ebank-web/browser /usr/share/nginx/html
+```
+
+`nginx.conf` renvoie `index.html` pour toute route inconnue (`try_files $uri $uri/ /index.html`),
+nécessaire au routage côté client d'Angular.
+
+### 8.2 Docker Compose
+
+| Conteneur | Image | Rôle |
+|-----------|-------|------|
+| `ebank-axonserver` | `axoniq/axonserver` | Event Store + bus de commandes / requêtes / événements |
+| `ebank-postgres` | `postgres:16-alpine` | une base par service : `beneficiary_db`, `transfer_db` (script `docker/postgres-init.sql`) |
+| `ebank-discovery`, `ebank-config`, `ebank-gateway` | build local | services techniques |
+| `ebank-beneficiary`, `ebank-transfer`, `ebank-chatbot` | build local | services métier |
+| `ebank-web` | build multi-stage | frontend Nginx (port 4200) |
+
+Points importants :
+
+- **Aucun `localhost` dans les conteneurs** : chaque adresse est une variable d'environnement
+  résolue sur le nom du service Docker (`DISCOVERY_SERVICE_URL=http://discovery-service:8761/eureka`,
+  `AXON_SERVER=axonserver:8124`, `DB_URL=jdbc:postgresql://postgres:5432/transfer_db`,
+  `BENEFICIARY_MCP_URL=http://beneficiary-service:8081`…). Les valeurs par défaut des
+  `application.properties` restent valables pour le développement local.
+- **Ordre de démarrage maîtrisé** : healthcheck `/actuator/health` sur chaque service Spring et
+  `depends_on: condition: service_healthy` (discovery → config → services métier → chatbot ; config → gateway → web).
+  L'image JRE ne contient pas `curl` : les healthchecks utilisent `wget`.
+- **Config Server** : le dossier `config-repo` est monté en lecture seule dans le conteneur
+  (`CONFIG_REPO_URI=file:/config-repo/`).
+- **Secrets** : `OPENAI_API_KEY` (et éventuellement `POSTGRES_PASSWORD`) sont substitués par
+  Docker Compose à partir du fichier `.env`, qui n'est pas versionné.
+- **Persistance** : volumes nommés pour Axon Server (événements) et PostgreSQL (projections).
+
+```powershell
+./mvnw -DskipTests package
+docker compose up -d --build --wait
+```
+
+Tous les conteneurs démarrent et passent à l'état `healthy` :
+
+![docker compose ps](screenshots/50-docker-compose-ps.png)
+
+Eureka dans Docker (les instances sont identifiées par l'identifiant de conteneur) :
+
+![Eureka Docker](screenshots/53-docker-eureka.png)
+
+Test de bout en bout sur la stack Docker (via la gateway) : création de bénéficiaires et de
+virements, exécution, montant refusé (`400`), lecture des projections stockées dans PostgreSQL :
+
+```
+transfer_db=# select description, amount, type, status from transfer;
+ description | amount  |  type   |  status
+-------------+---------+---------+----------
+ Internet    |  300.00 | INSTANT | PENDING
+ Loyer       | 2500.00 | NORMAL  | EXECUTED
+```
+
+Frontend servi par Nginx :
+
+![Web Docker](screenshots/51-docker-web-transfers.png)
+
+Chatbot dans Docker (client MCP → `beneficiary-service:8081` / `transfer-service:8082`) :
+
+![Chat Docker](screenshots/52-docker-web-chat.png)
+
+### 8.3 Intégration et déploiement continus (GitHub Actions)
+
+Fichier `.github/workflows/ci-cd.yml`, déclenché à chaque `push` et `pull request` sur `main` :
+
+```mermaid
+flowchart LR
+    push([push / PR sur main]) --> backend[backend<br/>mvnw verify<br/>compilation + 23 tests]
+    push --> frontend[frontend<br/>npm ci + ng build]
+    backend --> docker[docker<br/>build + push des 7 images<br/>ghcr.io]
+    frontend --> docker
+    backend --> deploy[deploy-test<br/>docker compose up --wait<br/>smoke test via la gateway]
+```
+
+| Job | Étapes |
+|-----|--------|
+| `backend` | JDK 21 (cache Maven), `./mvnw -B verify` (compilation + tests des agrégats), archivage des jars |
+| `frontend` | Node 24 (cache npm), `npm ci`, `ng build --configuration production` |
+| `docker` | uniquement sur `push` : connexion à GitHub Container Registry avec `GITHUB_TOKEN`, construction et publication des images `ghcr.io/<owner>/ebank-<service>` taguées `latest` et SHA du commit |
+| `deploy-test` | démarrage de la stack (sans le chatbot, qui exige une clé OpenAI) avec `docker compose up --wait`, puis *smoke test* via la gateway : création d'un bénéficiaire, lecture de la projection, vérification qu'un virement de 50 DH est refusé (`400`). Logs affichés en cas d'échec, `docker compose down -v` dans tous les cas |
+
+Vérification locale de l'étape `backend` :
+
+```
+[INFO] Reactor Summary for ebank-cqrs-parent 1.0.0:
+[INFO] discovery-service .................................. SUCCESS
+[INFO] config-service ..................................... SUCCESS
+[INFO] beneficiary-service ................................ SUCCESS   (7 tests)
+[INFO] transfer-service ................................... SUCCESS   (16 tests)
+[INFO] gateway-service .................................... SUCCESS
+[INFO] chat-bot-service ................................... SUCCESS
+[INFO] BUILD SUCCESS
+```
+
+**Remarque :** `mvnw` a été versionné depuis Windows sans bit d'exécution (mode `100644`) ;
+le job `backend` exécute `chmod +x mvnw` avant le build.
+
+**Évolution vers Kubernetes.** Les mêmes images peuvent être déployées sur Kubernetes : un
+`Deployment` + `Service` par micro-service, les variables d'environnement dans des `ConfigMap`,
+la clé OpenAI et les mots de passe dans des `Secret`, les healthchecks Actuator en
+`readinessProbe` / `livenessProbe` (`/actuator/health/readiness`, `/actuator/health/liveness`),
+et un `Ingress` devant la gateway et le frontend.

@@ -1,0 +1,149 @@
+# Stack complete du POC e-bank.
+# Prerequis : jars construits (./mvnw -DskipTests package) et OPENAI_API_KEY defini dans .env
+x-healthcheck: &actuator-healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 30s
+
+services:
+  axonserver:
+    image: axoniq/axonserver:2026.1.8-jdk-21
+    container_name: ebank-axonserver
+    environment:
+      AXONIQ_AXONSERVER_STANDALONE: "true"
+      AXONIQ_AXONSERVER_DEVMODE_ENABLED: "true"
+    ports:
+      - "8024:8024"
+      - "8124:8124"
+    volumes:
+      - axon-data:/axonserver/data
+      - axon-events:/axonserver/events
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: ebank-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ebank}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ebank}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ebank}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  discovery-service:
+    build: ./discovery-service
+    container_name: ebank-discovery
+    ports:
+      - "8761:8761"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8761/actuator/health"]
+      <<: *actuator-healthcheck
+
+  config-service:
+    build: ./config-service
+    container_name: ebank-config
+    ports:
+      - "9999:9999"
+    environment:
+      DISCOVERY_SERVICE_URL: http://discovery-service:8761/eureka
+      CONFIG_REPO_URI: file:/config-repo/
+    volumes:
+      - ./config-repo:/config-repo:ro
+    depends_on:
+      discovery-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9999/actuator/health"]
+      <<: *actuator-healthcheck
+
+  beneficiary-service:
+    build: ./beneficiary-service
+    container_name: ebank-beneficiary
+    ports:
+      - "8081:8081"
+    environment: &business-env
+      DISCOVERY_SERVICE_URL: http://discovery-service:8761/eureka
+      CONFIG_SERVICE_URL: http://config-service:9999
+      AXON_SERVER: axonserver:8124
+      DB_URL: jdbc:postgresql://postgres:5432/beneficiary_db
+      DB_USER: ${POSTGRES_USER:-ebank}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-ebank}
+    depends_on: &business-deps
+      config-service:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      axonserver:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8081/actuator/health"]
+      <<: *actuator-healthcheck
+
+  transfer-service:
+    build: ./transfer-service
+    container_name: ebank-transfer
+    ports:
+      - "8082:8082"
+    environment:
+      <<: *business-env
+      DB_URL: jdbc:postgresql://postgres:5432/transfer_db
+    depends_on: *business-deps
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8082/actuator/health"]
+      <<: *actuator-healthcheck
+
+  chat-bot-service:
+    build: ./chat-bot-service
+    container_name: ebank-chatbot
+    ports:
+      - "8083:8083"
+    environment:
+      DISCOVERY_SERVICE_URL: http://discovery-service:8761/eureka
+      CONFIG_SERVICE_URL: http://config-service:9999
+      BENEFICIARY_MCP_URL: http://beneficiary-service:8081
+      TRANSFER_MCP_URL: http://transfer-service:8082
+      # Substituee par Docker Compose a partir du fichier .env (jamais versionne)
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+    depends_on:
+      beneficiary-service:
+        condition: service_healthy
+      transfer-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8083/actuator/health"]
+      <<: *actuator-healthcheck
+
+  gateway-service:
+    build: ./gateway-service
+    container_name: ebank-gateway
+    ports:
+      - "8888:8888"
+    environment:
+      DISCOVERY_SERVICE_URL: http://discovery-service:8761/eureka
+      CONFIG_SERVICE_URL: http://config-service:9999
+      ALLOWED_ORIGINS: http://localhost:4200
+    depends_on:
+      config-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8888/actuator/health"]
+      <<: *actuator-healthcheck
+
+  ebank-web:
+    build: ./ebank-web
+    container_name: ebank-web
+    ports:
+      - "4200:80"
+    depends_on:
+      gateway-service:
+        condition: service_healthy
+
+volumes:
+  axon-data:
+  axon-events:
+  pg-data:

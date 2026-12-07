@@ -40,3 +40,4 @@ dist/
 ### Secrets ###
 .env
 *.env.local
+*.log

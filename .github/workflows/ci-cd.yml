@@ -6,9 +6,6 @@ on:
   pull_request:
     branches: [ main ]
 
-env:
-  SERVICES: "discovery-service config-service gateway-service beneficiary-service transfer-service chat-bot-service"
-
 jobs:
   # 1. Compilation + tests unitaires (agregats Axon) de tous les modules Maven
   backend:
@@ -46,7 +43,7 @@ jobs:
       - run: npm ci
       - run: npx ng build --configuration production
 
-  # 3. Images Docker publiees sur GitHub Container Registry (uniquement sur main)
+  # 3. Images Docker publiees sur GitHub Container Registry (uniquement sur main), une image par job
   docker:
     needs: [ backend, frontend ]
     if: github.event_name == 'push'
@@ -54,24 +51,35 @@ jobs:
     permissions:
       contents: read
       packages: write
+    strategy:
+      matrix:
+        service: [ discovery-service, config-service, gateway-service, beneficiary-service,
+                   transfer-service, chat-bot-service, ebank-web ]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: jars
+      - name: Lowercase owner (les noms d'images GHCR sont en minuscules)
+        id: owner
+        run: echo "name=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push images
-        run: |
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          for s in $SERVICES ebank-web; do
-            IMAGE=ghcr.io/$OWNER/ebank-$s
-            docker build -t $IMAGE:${{ github.sha }} -t $IMAGE:latest ./$s
-            docker push --all-tags $IMAGE
-          done
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          push: true
+          # Pas de manifeste d'attestation : GHCR refusait l'index multi-manifestes ("denied")
+          provenance: false
+          # Relie le package GHCR au depot, ce qui autorise GITHUB_TOKEN a y publier
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          tags: |
+            ghcr.io/${{ steps.owner.outputs.name }}/ebank-${{ matrix.service }}:latest
+            ghcr.io/${{ steps.owner.outputs.name }}/ebank-${{ matrix.service }}:${{ github.sha }}
 
   # 4. Deploiement de test : la stack est demarree avec Docker Compose et verifiee via la gateway
   deploy-test:

@@ -834,7 +834,7 @@ flowchart LR
 |-----|--------|
 | `backend` | JDK 21 (cache Maven), `./mvnw -B verify` (compilation + tests des agrégats), archivage des jars |
 | `frontend` | Node 24 (cache npm), `npm ci`, `ng build --configuration production` |
-| `docker` | uniquement sur `push` : connexion à GitHub Container Registry avec `GITHUB_TOKEN`, construction et publication des images `ghcr.io/<owner>/ebank-<service>` taguées `latest` et SHA du commit |
+| `docker` | uniquement sur `push`, une **matrice** de 7 jobs parallèles (un par image) : `docker/build-push-action` publie `ghcr.io/<owner>/ebank-<service>` sur GitHub Container Registry avec `GITHUB_TOKEN`, tags `latest` et SHA du commit |
 | `deploy-test` | démarrage de la stack (sans le chatbot, qui exige une clé OpenAI) avec `docker compose up --wait`, puis *smoke test* via la gateway : création d'un bénéficiaire, lecture de la projection, vérification qu'un virement de 50 DH est refusé (`400`). Logs affichés en cas d'échec, `docker compose down -v` dans tous les cas |
 
 Vérification locale de l'étape `backend` :
@@ -849,6 +849,15 @@ Vérification locale de l'étape `backend` :
 [INFO] chat-bot-service ................................... SUCCESS
 [INFO] BUILD SUCCESS
 ```
+
+**Problème rencontré : publication refusée par GHCR.** La première version du job construisait
+les images dans une boucle shell (`docker build` puis `docker push`). Les couches étaient envoyées,
+mais le registre refusait le manifeste (`error from registry: denied`). Deux corrections :
+
+- le label `org.opencontainers.image.source=<url du dépôt>` relie chaque package GHCR au dépôt,
+  ce qui autorise le `GITHUB_TOKEN` du workflow à le créer et à le mettre à jour ;
+- `provenance: false` : le moteur Docker récent ajoute un manifeste d'attestation et pousse un
+  index multi-manifestes, que l'on désactive.
 
 **Remarque :** `mvnw` a été versionné depuis Windows sans bit d'exécution (mode `100644`) ;
 le job `backend` exécute `chmod +x mvnw` avant le build.

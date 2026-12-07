@@ -336,3 +336,138 @@ Recherche :
 Règle métier — RIB invalide :
 
 ![RIB invalide](screenshots/07-invalid-rib.png)
+
+---
+
+## 4. Service de gestion des virements (CQRS + Event Sourcing)
+
+### 4.1 Côté commande
+
+| Élément | Classe |
+|---------|--------|
+| Commandes | `CreateTransferCommand`, `ChangeTransferStatusCommand(id, targetStatus, reason)` |
+| Événements | `TransferCreatedEvent` (état initial `PENDING`), `TransferStatusChangedEvent(previousStatus, newStatus, reason, date)` |
+| Agrégat | `TransferAggregate` |
+| API REST | `POST /commands/transfers`, `PUT /commands/transfers/{id}/execute`, `PUT .../{id}/reject`, `PUT .../{id}/cancel`, `GET .../{id}/events` |
+
+Un seul événement de changement d'état, qui porte l'état précédent et le nouvel état, suffit à
+reconstruire tout l'historique du virement. Toutes les transitions passent par la même commande,
+donc par la même vérification.
+
+**Règles à la création :**
+
+```java
+if (command.amount() == null || command.amount().compareTo(MIN_AMOUNT) <= 0)   // MIN_AMOUNT = 100
+    throw new AmountNotAllowedException(command.amount());
+if (!checkBalance(command.sourceRib(), command.amount()))
+    throw new BalanceNotSufficientException(command.sourceRib());
+```
+
+La méthode privée `checkBalance` simule l'appel au service des comptes. Pour la démonstration,
+le compte `007780000123456789012396` a un solde de 20 000 DH, le compte `181000000098765432109894`
+un solde de 500 DH, et tout autre compte dispose de 50 000 DH. Les montants sont des `BigDecimal`
+(jamais de `double` pour de la monnaie).
+
+### 4.2 Transitions d'état autorisées
+
+Les transitions sont définies dans l'énumération elle-même, ce qui les rend testables sans Axon :
+
+```java
+public Set<TransferStatus> allowedTransitions() {
+    return switch (this) {
+        case PENDING -> Set.of(EXECUTED, REJECTED, CANCELED);
+        case EXECUTED, REJECTED, CANCELED -> Set.of();
+    };
+}
+```
+
+| Depuis \ Vers | PENDING | EXECUTED | REJECTED | CANCELED |
+|---------------|:-------:|:--------:|:--------:|:--------:|
+| **PENDING** | ✗ | ✓ | ✓ (motif obligatoire) | ✓ (virement NORMAL uniquement) |
+| **EXECUTED** | ✗ | ✗ | ✗ | ✗ |
+| **REJECTED** | ✗ | ✗ | ✗ | ✗ |
+| **CANCELED** | ✗ | ✗ | ✗ | ✗ |
+
+Règles métier complémentaires appliquées dans l'agrégat :
+
+- un **virement instantané ne peut pas être annulé** par le client : il est traité immédiatement,
+  seule la banque peut encore l'exécuter ou le rejeter ;
+- un **rejet doit être motivé** (`reason` obligatoire), le motif est conservé dans l'événement et la projection.
+
+Une transition refusée lève `TransitionNotAllowedException` et **aucun événement n'est publié**.
+
+### 4.3 Côté lecture
+
+| Élément | Classe |
+|---------|--------|
+| Entité JPA | `Transfer` (avec `statusReason` et `lastUpdate`) |
+| Requêtes | `GetAllTransfersQuery`, `GetTransferByIdQuery`, `GetTransfersByBeneficiaryQuery`, `GetTransfersByStatusQuery` |
+| Projection | `TransferProjection` |
+| API REST | `GET /query/transfers[?status=]`, `GET /query/transfers/{id}`, `GET /query/transfers/beneficiary/{beneficiaryId}` |
+
+### 4.4 Tests unitaires de l'agrégat (16 tests)
+
+| Test | Vérifie |
+|------|---------|
+| `shouldCreatePendingTransferWhenRulesAreRespected` | création → `TransferCreatedEvent` en `PENDING` |
+| `shouldRejectAmountEqualTo100` / `shouldRejectAmountLowerThan100` | montant ≤ 100 refusé, aucun événement |
+| `shouldAcceptAmountJustAbove100` | 100,01 DH accepté (limite stricte) |
+| `shouldRejectWhenBalanceIsNotSufficient` / `shouldAcceptAmountEqualToBalance` | contrôle du solde, cas limite |
+| `shouldExecutePendingTransfer`, `shouldRejectPendingTransferWithReason`, `shouldCancelPendingNormalTransfer` | transitions autorisées |
+| `shouldRequireReasonToReject` | rejet sans motif refusé |
+| `shouldNotCancelInstantTransfer` | règle du virement instantané |
+| `shouldNotGoBackToPending` | pas de retour en arrière |
+| `terminalStatusesAreFinal` (paramétré × 3) | depuis EXECUTED / REJECTED / CANCELED, toutes les cibles sont refusées |
+| `transitionTableMatchesBusinessRules` | table des transitions de l'énumération |
+
+```
+[INFO] Tests run: 16, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+### 4.5 Tests de bout en bout
+
+Scénarios dans `transfer-service/requests.http` :
+
+| Scénario | Résultat |
+|----------|----------|
+| 4 virements créés (3 NORMAL, 1 INSTANT) | `200`, état `PENDING` |
+| Montant = 100 DH | `400 Le montant doit etre strictement superieur a 100 DH` |
+| 800 DH depuis le compte à 500 DH | `400 Solde insuffisant` |
+| T1 : `execute` | `200` → `EXECUTED` |
+| T1 : `cancel` après exécution | `400 Transition EXECUTED -> CANCELED interdite` |
+| T2 : `reject` avec motif | `200` → `REJECTED` |
+| T3 (instantané) : `cancel` | `400 ... un virement instantane ne peut pas etre annule` |
+| T4 : `cancel` | `200` → `CANCELED` |
+
+Liste des virements (projection) :
+
+![Virements](screenshots/10-query-transfers.png)
+
+Montant non autorisé :
+
+![Montant ≤ 100](screenshots/11-amount-not-allowed.png)
+
+Solde insuffisant :
+
+![Solde insuffisant](screenshots/12-balance-not-sufficient.png)
+
+Transition depuis un état terminal :
+
+![Transition interdite](screenshots/13-transition-terminal.png)
+
+Annulation d'un virement instantané :
+
+![Annulation instantané](screenshots/14-instant-cancel.png)
+
+Historique d'un virement (création puis exécution) :
+
+![Événements d'un virement](screenshots/15-transfer-events.png)
+
+Filtre par état :
+
+![Virements en attente](screenshots/16-transfers-pending.png)
+
+Event Store : événements des deux agrégats (`BeneficiaryAggregate` et `TransferAggregate`) :
+
+![Event Store](screenshots/17-axon-event-store-transfers.png)

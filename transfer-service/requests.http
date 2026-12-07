@@ -1,0 +1,39 @@
+@beneficiaryId = 9e6c63c7-5d9d-417f-853a-411cd79cb100
+
+### Creer un virement normal (solde du compte : 20 000 DH)
+POST http://localhost:8082/commands/transfers
+Content-Type: application/json
+
+{"beneficiaryId": "{{beneficiaryId}}", "sourceRib": "007780000123456789012396", "amount": 1500, "description": "Loyer decembre", "type": "NORMAL"}
+
+### Montant <= 100 DH -> 400
+POST http://localhost:8082/commands/transfers
+Content-Type: application/json
+
+{"beneficiaryId": "{{beneficiaryId}}", "sourceRib": "007780000123456789012396", "amount": 100, "description": "Test", "type": "NORMAL"}
+
+### Solde insuffisant (compte a 500 DH) -> 400
+POST http://localhost:8082/commands/transfers
+Content-Type: application/json
+
+{"beneficiaryId": "{{beneficiaryId}}", "sourceRib": "181000000098765432109894", "amount": 800, "description": "Test", "type": "INSTANT"}
+
+### Executer
+PUT http://localhost:8082/commands/transfers/{{id}}/execute
+
+### Rejeter (motif obligatoire)
+PUT http://localhost:8082/commands/transfers/{{id}}/reject
+Content-Type: application/json
+
+{"reason": "Compte beneficiaire cloture"}
+
+### Annuler
+PUT http://localhost:8082/commands/transfers/{{id}}/cancel
+
+### Lister / filtrer par etat / par beneficiaire
+GET http://localhost:8082/query/transfers
+GET http://localhost:8082/query/transfers?status=PENDING
+GET http://localhost:8082/query/transfers/beneficiary/{{beneficiaryId}}
+
+### Historique des evenements
+GET http://localhost:8082/commands/transfers/{{id}}/events

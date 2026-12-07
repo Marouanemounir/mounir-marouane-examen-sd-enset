@@ -471,3 +471,93 @@ Filtre par état :
 Event Store : événements des deux agrégats (`BeneficiaryAggregate` et `TransferAggregate`) :
 
 ![Event Store](screenshots/17-axon-event-store-transfers.png)
+
+---
+
+## 6. Services techniques
+
+> Cette partie a été réalisée avant la question 5, car le chatbot s'appuie sur la découverte
+> et la gateway.
+
+### 6.1 discovery-service (Eureka Server, port 8761)
+
+```properties
+spring.application.name=discovery-service
+server.port=8761
+# Le serveur Eureka ne s'enregistre pas aupres de lui-meme
+eureka.client.register-with-eureka=false
+eureka.client.fetch-registry=false
+```
+
+Chaque micro-service est client Eureka et lit l'adresse de l'annuaire dans une variable
+d'environnement, avec une valeur par défaut pour le développement local :
+`eureka.client.service-url.defaultZone=${DISCOVERY_SERVICE_URL:http://localhost:8761/eureka}`.
+
+![Eureka — tous les services](screenshots/20-eureka-all-services.png)
+
+### 6.2 config-service (Spring Cloud Config Server, port 9999)
+
+Le Config Server utilise le profil `native` : les fichiers de configuration sont versionnés dans le
+dossier `config-repo/` du dépôt Git du projet.
+
+| Fichier | Contenu |
+|---------|---------|
+| `config-repo/application.properties` | configuration **commune** : adresse d'Axon Server, sérialiseur Jackson, endpoints Actuator |
+| `config-repo/beneficiary-service.properties` | configuration propre au service des bénéficiaires |
+| `config-repo/transfer-service.properties` | configuration propre au service des virements |
+
+Les services s'y connectent avec
+`spring.config.import=optional:configserver:${CONFIG_SERVICE_URL:http://localhost:9999}`.
+L'option `optional:` permet de démarrer un service seul pendant le développement.
+
+Test : `GET http://localhost:9999/beneficiary-service/default` renvoie la fusion des deux fichiers
+(`beneficiary-service.properties` prioritaire sur `application.properties`).
+
+### 6.3 gateway-service (Spring Cloud Gateway réactive, port 8888)
+
+Dépendance : `spring-cloud-starter-gateway-server-webflux` (version réactive, basée sur WebFlux et Netty).
+
+**Routes statiques** : les chemins métier sont routés vers le nom Eureka du service. Le préfixe
+`lb://` active le load balancing côté client (Spring Cloud LoadBalancer).
+
+```yaml
+routes:
+  - id: beneficiary-service
+    uri: lb://BENEFICIARY-SERVICE
+    predicates:
+      - Path=/commands/beneficiaries/**, /query/beneficiaries/**
+  - id: transfer-service
+    uri: lb://TRANSFER-SERVICE
+    predicates:
+      - Path=/commands/transfers/**, /query/transfers/**
+  - id: chat-bot-service
+    uri: lb://CHAT-BOT-SERVICE
+    predicates:
+      - Path=/chat/**
+```
+
+**Routes dynamiques** : avec `discovery.locator.enabled=true`, tout service enregistré est
+accessible sous la forme `http://localhost:8888/<NOM-EUREKA>/<chemin>`, sans configuration.
+
+**CORS** : déclaré une seule fois, à l'entrée du système (`globalcors`), pour l'origine du frontend
+Angular. Le filtre `DedupeResponseHeader` évite les en-têtes en double.
+
+| Test via la gateway | Résultat |
+|---------------------|----------|
+| `GET :8888/query/beneficiaries` (route statique) | `200`, liste des bénéficiaires |
+| `GET :8888/query/transfers?status=PENDING` | `200` |
+| `GET :8888/TRANSFER-SERVICE/query/transfers?status=EXECUTED` (route dynamique) | `200` |
+| `POST :8888/commands/transfers` | `200`, identifiant du virement |
+| `OPTIONS` avec `Origin: http://localhost:4200` | `200`, `Access-Control-Allow-Origin: http://localhost:4200` |
+
+Route statique :
+
+![Route statique](screenshots/21-gateway-static-route.png)
+
+Route dynamique :
+
+![Route dynamique](screenshots/22-gateway-dynamic-route.png)
+
+Routes chargées (`/actuator/gateway/routes`) :
+
+![Routes de la gateway](screenshots/23-gateway-routes.png)

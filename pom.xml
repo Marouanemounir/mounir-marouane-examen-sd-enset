@@ -21,6 +21,7 @@
         <module>config-service</module>
         <module>beneficiary-service</module>
         <module>transfer-service</module>
+        <module>gateway-service</module>
     </modules>
 
     <properties>

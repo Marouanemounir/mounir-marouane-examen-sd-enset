@@ -1,0 +1,53 @@
+server:
+  port: 8888
+
+spring:
+  application:
+    name: gateway-service
+  config:
+    import: optional:configserver:${CONFIG_SERVICE_URL:http://localhost:9999}
+  cloud:
+    gateway:
+      server:
+        webflux:
+          # Routes statiques : chemins metier -> nom du service dans Eureka (load balancing via lb://)
+          routes:
+            - id: beneficiary-service
+              uri: lb://BENEFICIARY-SERVICE
+              predicates:
+                - Path=/commands/beneficiaries/**, /query/beneficiaries/**
+            - id: transfer-service
+              uri: lb://TRANSFER-SERVICE
+              predicates:
+                - Path=/commands/transfers/**, /query/transfers/**
+            - id: chat-bot-service
+              uri: lb://CHAT-BOT-SERVICE
+              predicates:
+                - Path=/chat/**
+          # Routes dynamiques : http://localhost:8888/BENEFICIARY-SERVICE/query/beneficiaries
+          discovery:
+            locator:
+              enabled: true
+          # CORS declare une seule fois, a l'entree du systeme
+          globalcors:
+            cors-configurations:
+              '[/**]':
+                allowed-origins: ${ALLOWED_ORIGINS:http://localhost:4200}
+                allowed-methods: GET, POST, PUT, DELETE, OPTIONS
+                allowed-headers: "*"
+                allow-credentials: true
+          default-filters:
+            - DedupeResponseHeader=Access-Control-Allow-Origin Access-Control-Allow-Credentials, RETAIN_UNIQUE
+
+eureka:
+  client:
+    service-url:
+      defaultZone: ${DISCOVERY_SERVICE_URL:http://localhost:8761/eureka}
+  instance:
+    prefer-ip-address: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,gateway

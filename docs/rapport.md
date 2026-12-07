@@ -859,6 +859,14 @@ mais le registre refusait le manifeste (`error from registry: denied`). Deux cor
 - `provenance: false` : le moteur Docker récent ajoute un manifeste d'attestation et pousse un
   index multi-manifestes, que l'on désactive.
 
+**Problème rencontré : smoke test trop précoce.** Le premier passage de `deploy-test` a échoué
+(`curl` code 22) alors que tous les conteneurs étaient `healthy`. Les logs de la gateway indiquaient
+`No servers available for service: BENEFICIARY-SERVICE` : au démarrage, la gateway ne connaissait
+qu'une instance, et elle ne rafraîchit son registre Eureka que toutes les 30 s (plus le cache du
+load balancer). Un conteneur `healthy` n'est donc pas encore forcément **routable**. Le `sleep`
+fixe a été remplacé par une attente active : le script interroge les routes de la gateway toutes
+les 5 s (3 min maximum) avant de lancer les tests.
+
 **Remarque :** `mvnw` a été versionné depuis Windows sans bit d'exécution (mode `100644`) ;
 le job `backend` exécute `chmod +x mvnw` avant le build.
 

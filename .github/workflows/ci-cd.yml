@@ -94,7 +94,17 @@ jobs:
         run: docker compose up -d --build --wait gateway-service beneficiary-service transfer-service
       - name: Smoke test through the gateway
         run: |
-          sleep 20
+          # La gateway ne voit un service qu'apres le rafraichissement de son registre Eureka
+          # (30 s) et du cache du load balancer : on attend que les routes repondent
+          wait_route() {
+            for i in $(seq 1 36); do
+              curl -sf -o /dev/null "$1" && echo "OK $1" && return 0
+              echo "en attente de $1 ($i)"; sleep 5
+            done
+            return 1
+          }
+          wait_route http://localhost:8888/query/beneficiaries
+          wait_route http://localhost:8888/query/transfers
           ID=$(curl -sf -X POST http://localhost:8888/commands/beneficiaries \
                 -H 'Content-Type: application/json' \
                 -d '{"firstName":"Test","lastName":"CI","rib":"007780000123456789012396","type":"PHYSICAL"}')

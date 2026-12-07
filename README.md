@@ -31,3 +31,64 @@ avec un **assistant conversationnel** connecté aux services métier via **MCP**
 | Axon Server | 8024 / 8124 | Broker de messages + Event Store |
 
 Le rapport détaillé se trouve dans [`docs/rapport.md`](docs/rapport.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    web[ebank-web :4200] --> gw[gateway-service :8888]
+    gw --> ben[beneficiary-service :8081]
+    gw --> trf[transfer-service :8082]
+    gw --> bot[chat-bot-service :8083]
+    bot -- MCP --> ben
+    bot -- MCP --> trf
+    ben <--> axon[(Axon Server)]
+    trf <--> axon
+    bot --> llm[[OpenAI]]
+```
+
+## Lancement
+
+Prérequis : Java 21, Docker, Node 24 (pour le développement du frontend).
+Créer un fichier `.env` à la racine (il n'est pas versionné) :
+
+```properties
+OPENAI_API_KEY=sk-...
+```
+
+### Avec Docker Compose
+
+```bash
+./mvnw -DskipTests package
+docker compose up -d --build --wait
+```
+
+Puis ouvrir http://localhost:4200 (frontend), http://localhost:8761 (Eureka),
+http://localhost:8024 (Axon Server).
+
+### En local
+
+1. `docker run -d -p 8024:8024 -p 8124:8124 -e AXONIQ_AXONSERVER_STANDALONE=true axoniq/axonserver`
+2. Démarrer dans l'ordre : `discovery-service`, `config-service`, `beneficiary-service`,
+   `transfer-service`, `chat-bot-service`, `gateway-service` (`java -jar target/*.jar` depuis
+   le dossier de chaque module, pour que `../config-repo` et `../.env` soient trouvés).
+3. `cd ebank-web && npm install && npx ng serve`
+
+## Principaux endpoints (via la gateway :8888)
+
+| Méthode | Chemin | Rôle |
+|---------|--------|------|
+| POST | `/commands/beneficiaries` | créer un bénéficiaire (RIB vérifié) |
+| PUT / DELETE | `/commands/beneficiaries/{id}` | modifier / supprimer |
+| GET | `/query/beneficiaries[/search?keyword=]` | lire la projection |
+| POST | `/commands/transfers` | créer un virement (> 100 DH, solde suffisant) |
+| PUT | `/commands/transfers/{id}/execute` \| `/reject` \| `/cancel` | changer l'état |
+| GET | `/query/transfers[?status=]` | lire les virements |
+| GET | `/commands/{beneficiaries\|transfers}/{id}/events` | historique de l'agrégat (Event Store) |
+| POST | `/chat` | assistant conversationnel |
+
+## Tests
+
+```bash
+./mvnw verify   # 7 tests BeneficiaryAggregate + 16 tests TransferAggregate
+```

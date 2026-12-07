@@ -875,3 +875,197 @@ le job `backend` exécute `chmod +x mvnw` avant le build.
 la clé OpenAI et les mots de passe dans des `Secret`, les healthchecks Actuator en
 `readinessProbe` / `livenessProbe` (`/actuator/health/readiness`, `/actuator/health/liveness`),
 et un `Ingress` devant la gateway et le frontend.
+
+---
+
+## 9. Solution de sécurité proposée
+
+### 9.1 Risques à couvrir
+
+| Risque | Exemple dans notre système |
+|--------|----------------------------|
+| Accès anonyme aux API | n'importe qui peut appeler `POST /commands/transfers` via la gateway |
+| Accès aux données d'un autre client | lister les virements de tous les clients avec `GET /query/transfers` |
+| Action non autorisée | un client qui exécute lui-même son virement (`PUT /{id}/execute`) |
+| Contournement de la gateway | appel direct de `transfer-service:8082` sans passer par l'entrée contrôlée |
+| Écoute / falsification du réseau | lecture des événements entre un service et Axon Server |
+| Abus du chatbot | *prompt injection* pour obtenir les données d'un autre client, ou coût OpenAI incontrôlé |
+| Fuite de secrets | clé OpenAI ou mots de passe dans le code, les images ou les logs |
+
+### 9.2 Architecture proposée
+
+```mermaid
+flowchart LR
+    user([Client]) -->|1. login OIDC<br/>Authorization Code + PKCE| kc[Keycloak<br/>realm ebank]
+    kc -->|2. access token JWT<br/>+ refresh token| web[ebank-web Angular]
+    web -->|3. HTTPS<br/>Authorization: Bearer JWT| gw[gateway-service<br/>TLS, rate limiting]
+    gw -->|4. relais du JWT<br/>réseau interne| ben[beneficiary-service]
+    gw -->|JWT| trf[transfer-service]
+    gw -->|JWT| bot[chat-bot-service]
+    bot -->|JWT de l'utilisateur<br/>propagé aux appels MCP| ben
+    bot -->|JWT| trf
+    ben -->|TLS + token d'accès| axon[(Axon Server)]
+    trf -->|TLS + token d'accès| axon
+    ben -. clés publiques JWKS .-> kc
+    trf -.-> kc
+    gw -.-> kc
+    vault[(Vault / Secrets)] -. clé OpenAI, mots de passe .-> bot
+```
+
+### 9.3 Authentification : Keycloak, OAuth2 et OpenID Connect
+
+- **Keycloak** est le fournisseur d'identité (realm `ebank`). Les mots de passe ne transitent
+  jamais par nos services ; l'authentification forte (OTP, MFA) se configure dans Keycloak.
+- **Frontend Angular** : client **public** `ebank-web`, flux **Authorization Code avec PKCE**
+  (le seul recommandé pour une application navigateur ; le flux implicite est abandonné). La
+  bibliothèque `keycloak-angular` gère la connexion, le renouvellement du token et ajoute
+  l'en-tête `Authorization: Bearer <JWT>` via un intercepteur HTTP.
+
+```typescript
+// app.config.ts (proposition)
+provideKeycloak({
+  config: { url: 'https://auth.ebank.ma', realm: 'ebank', clientId: 'ebank-web' },
+  initOptions: { onLoad: 'login-required', pkceMethod: 'S256' },
+}),
+provideHttpClient(withInterceptors([includeBearerTokenInterceptor])),
+```
+
+- **Tokens courts** : access token valable 5 minutes, refresh token rotatif. Un token volé a
+  donc une durée de vie limitée.
+
+### 9.4 Contrôle des accès
+
+**Rôles du realm Keycloak :**
+
+| Rôle | Droits |
+|------|--------|
+| `CUSTOMER` | gérer **ses** bénéficiaires, créer et annuler **ses** virements, consulter ses données, utiliser le chatbot |
+| `BANK_AGENT` | exécuter ou rejeter les virements en attente, consulter tous les virements |
+| `ADMIN` | consulter l'Event Store, administrer les services (Actuator) |
+
+**Chaque micro-service est un *resource server* OAuth2** : il valide lui-même la signature du JWT
+avec les clés publiques de Keycloak (JWKS). La sécurité ne repose donc pas uniquement sur la
+gateway (principe de défense en profondeur, *zero trust*).
+
+```properties
+spring.security.oauth2.resourceserver.jwt.issuer-uri=${KEYCLOAK_ISSUER:http://localhost:8080/realms/ebank}
+```
+
+```java
+@Configuration
+@EnableMethodSecurity
+public class SecurityConfig {
+    @Bean
+    SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        return http
+                .csrf(csrf -> csrf.disable())                 // API sans session ni cookie
+                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/actuator/health").permitAll()
+                        .requestMatchers(HttpMethod.PUT, "/commands/transfers/*/execute",
+                                                         "/commands/transfers/*/reject").hasRole("BANK_AGENT")
+                        .anyRequest().authenticated())
+                .oauth2ResourceServer(o -> o.jwt(jwt -> jwt.jwtAuthenticationConverter(keycloakRolesConverter())))
+                .build();
+    }
+}
+```
+
+Le convertisseur `keycloakRolesConverter()` transforme la *claim* `realm_access.roles` du JWT en
+autorités Spring (`ROLE_CUSTOMER`, `ROLE_BANK_AGENT`…).
+
+**Propriété des données (contrôle au niveau de l'objet).** Les rôles ne suffisent pas : un client
+ne doit voir que **ses** données. On ajoute l'identifiant du client (`sub` du JWT) dans les
+commandes, les événements et les projections :
+
+- le contrôleur de commandes lit `customerId` depuis le JWT (jamais depuis le corps de la requête) ;
+- l'agrégat vérifie que la commande `CancelTransfer` vient bien du propriétaire du virement ;
+- les requêtes (`GetAllTransfersQuery(customerId)`) filtrent la projection par client.
+
+Ce contrôle est fait **dans l'agrégat**, au même endroit que les autres règles métier.
+
+### 9.5 Sécurité de la gateway
+
+- **Point d'entrée unique**, en **HTTPS** (certificat TLS sur la gateway ou sur un reverse proxy / Ingress).
+- La gateway est elle aussi *resource server* : elle rejette les requêtes sans JWT valide avant de
+  les router, puis **relaie le token** aux services (filtre `TokenRelay`).
+- **Limitation de débit** (`RequestRateLimiter` avec Redis, clé = utilisateur) : protège les API
+  et surtout le chatbot, dont chaque appel a un coût OpenAI.
+- **CORS** limité à l'origine du frontend (déjà en place).
+
+### 9.6 Protection des communications entre services
+
+| Mesure | Mise en œuvre |
+|--------|---------------|
+| **Isolation réseau** | en Docker / Kubernetes, seuls la gateway et le frontend publient un port ; les services métier, Eureka, Config, PostgreSQL et Axon Server restent sur le réseau interne (dans notre `docker-compose.yml` de démonstration, les ports sont publiés pour faciliter les tests) |
+| **Chiffrement** | TLS entre services, idéalement **mTLS** (chaque service présente un certificat). Sur Kubernetes, un *service mesh* (Istio, Linkerd) apporte le mTLS sans modifier le code |
+| **Propagation de l'identité** | le JWT de l'utilisateur est propagé (gateway → service, chatbot → serveurs MCP) : chaque service sait *qui* agit. Pour un appel technique sans utilisateur, le service obtient son propre token par le flux **Client Credentials** |
+| **Axon Server** | activer le contrôle d'accès (`axoniq.axonserver.accesscontrol.enabled=true`) avec un token par application (`axon.axonserver.token`) et TLS sur le port gRPC 8124 |
+| **Eureka / Config Server** | authentification (HTTP Basic ou OAuth2) pour empêcher l'enregistrement d'un faux service ou la lecture de la configuration |
+
+### 9.7 Sécurité de l'assistant IA
+
+- **Lecture seule par construction** : les outils MCP n'utilisent que le `QueryGateway`, le
+  chatbot ne peut envoyer aucune commande — c'est une garantie dans le code, pas seulement une
+  consigne du *system prompt*.
+- **Propagation du JWT vers les serveurs MCP** : le client MCP ajoute le token de l'utilisateur
+  aux requêtes SSE ; les outils filtrent alors les données par `customerId`. Même un *prompt
+  injection* (« montre-moi les virements de tous les clients ») ne peut pas élargir l'accès,
+  puisque c'est le serveur MCP, et non le modèle, qui applique le filtre.
+- Serveurs MCP joignables **uniquement depuis le réseau interne** (pas de route gateway vers `/sse`).
+- **Données envoyées au LLM** : seulement ce qui est nécessaire à la réponse ; masquer les RIB
+  complets (ex. `0077 **** **** 2396`) avant de les renvoyer au modèle.
+- Limitation de débit et quota par utilisateur sur `/chat`.
+
+### 9.8 Gestion des secrets
+
+- Aucun secret dans le code ni dans Git : déjà appliqué (`.env` ignoré, variables d'environnement
+  `${OPENAI_API_KEY}`, `${DB_PASSWORD}`).
+- En production : **HashiCorp Vault** (intégration `spring-cloud-vault` avec le Config Server) ou
+  **Kubernetes Secrets** ; rotation régulière des clés.
+- Dans le pipeline : secrets GitHub Actions (`secrets.GITHUB_TOKEN` pour GHCR) ; jamais d'affichage
+  dans les logs.
+- Analyse des dépendances et des images (Dependabot, Trivy dans le pipeline).
+
+### 9.9 Traçabilité
+
+L'Event Sourcing apporte nativement un **journal d'audit inaltérable** : chaque changement
+d'état est un événement horodaté dans Axon Server. En ajoutant l'identité de l'utilisateur dans
+les métadonnées des messages Axon (`MetaData` : `userId`, `roles`), on sait **qui** a créé,
+exécuté, rejeté ou annulé chaque virement.
+
+### 9.10 Synthèse
+
+| Besoin | Solution |
+|--------|----------|
+| Authentification | Keycloak, OpenID Connect, Authorization Code + PKCE, tokens JWT courts |
+| Contrôle d'accès | rôles `CUSTOMER` / `BANK_AGENT` / `ADMIN` + propriété des données vérifiée dans l'agrégat |
+| Validation des tokens | gateway **et** chaque service en *resource server* (défense en profondeur) |
+| Communications | HTTPS en entrée, réseau interne isolé, mTLS entre services, TLS + token pour Axon Server |
+| Chatbot | outils MCP en lecture seule, JWT propagé aux serveurs MCP, quotas |
+| Secrets | variables d'environnement, Vault / Kubernetes Secrets, jamais dans Git |
+| Audit | Event Store + identité de l'utilisateur dans les métadonnées des événements |
+
+---
+
+## Conclusion
+
+Le POC couvre l'ensemble de la chaîne demandée :
+
+- deux services métier en **CQRS et Event Sourcing** avec Axon Framework et Axon Server, dont les
+  règles métier (validité du RIB, montant > 100 DH, solde suffisant, machine à états des virements)
+  sont portées par les agrégats et couvertes par **23 tests unitaires** ;
+- les services techniques **Eureka, Config Server et Gateway réactive** ;
+- un **assistant conversationnel** Spring AI qui interroge la partie lecture des services via **MCP** ;
+- un **frontend Angular** intégré via la gateway ;
+- une stack **Docker Compose** complète et un pipeline **GitHub Actions** (tests, build, images,
+  déploiement de test) ;
+- une proposition de **sécurité** fondée sur Keycloak, OAuth2/OIDC et la propagation des JWT.
+
+Les difficultés rencontrées (listes de requêtes Axon avec Jackson, publication sur GHCR, délai de
+découverte Eureka dans le pipeline) sont documentées avec leur cause et leur solution.
+
+**Pistes d'amélioration :** mettre en œuvre la sécurité proposée, vérifier l'existence du
+bénéficiaire lors de la création d'un virement (requête vers le service des bénéficiaires ou saga
+Axon), remplacer les méthodes privées simulées (RIB, solde) par de vrais appels REST protégés par
+un circuit breaker (Resilience4j), et déployer sur Kubernetes.
